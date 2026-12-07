@@ -1,0 +1,96 @@
+name: CIBERNET - Pipeline DevSecOps Escalable (SAST + SCA + DAST)
+
+on:
+  push:
+    branches: [ "main" ]
+  pull_request:
+    branches: [ "main" ]
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_call:
+
+permissions:
+  contents: read
+  security-events: write
+  issues: write
+
+jobs:
+  sast-semgrep:
+    name: 1. SAST - Análisis Estático (Semgrep)
+    runs-on: ubuntu-latest
+    container:
+      image: semgrep/semgrep
+    steps:
+      - uses: actions/checkout@v4
+      - name: Escanear código fuente
+        run: semgrep scan --config auto --sarif -o sast.sarif .
+      - name: Vincular hallazgos en GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: sast.sarif
+          category: sast
+
+  sca-trivy:
+    name: 2. SCA - Detección de CVE (Trivy)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Escanear dependencias buscando CVEs
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: 'fs'
+          scan-ref: '.'
+          format: 'json'
+          output: 'trivy.json'
+          severity: 'CRITICAL,HIGH'
+
+      - name: Asistente Automatizado + Quality Gate
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            if (!fs.existsSync('trivy.json')) return;
+            const report = JSON.parse(fs.readFileSync('trivy.json', 'utf8'));
+            let cves = [];
+            (report.Results || []).forEach(r => {
+              (r.Vulnerabilities || []).forEach(v => {
+                cves.push(`- **${v.VulnerabilityID}** (${v.Severity}) en \`${v.PkgName}\` v${v.InstalledVersion} → Actualizar a \`${v.FixedVersion || 'última versión'}\``);
+              });
+            });
+            if (cves.length > 0) {
+              await github.rest.issues.create({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                title: `🚨 [Auto-Assist] ${cves.length} CVEs detectados - Despliegue detenido`,
+                body: `### Asistente DevSecOps CIBERNET\nSe detuvo el despliegue al detectar vulnerabilidades conocidas:\n\n${cves.join('\n')}`
+              });
+              core.setFailed('Quality Gate: CVEs críticos/altos encontrados.');
+            }
+
+  dast-zap:
+    name: 3. DAST - Pruebas Dinámicas (OWASP ZAP)
+    runs-on: ubuntu-latest
+    needs: [sast-semgrep, sca-trivy]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Levantar entorno efímero con src/
+        run: |
+          python3 -m http.server 8080 --directory src &
+          sleep 3
+      - name: Rastrear y auditar rutas dinámicamente
+        uses: zaproxy/action-baseline@v0.14.0
+        with:
+          target: 'http://localhost:8080'
+          allow_issue_writing: true
+          cmd_options: '-a'
+
+  auto-deploy:
+    name: 4. Despliegue Automático (Zero-Config)
+    runs-on: ubuntu-latest
+    needs: [sast-semgrep, sca-trivy, dast-zap]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    steps:
+      - uses: actions/checkout@v4
+      - name: Publicar contenido aprobado
+        run: echo "✅ SAST, SCA y DAST superados. Portal listo para sincronización en DMZ."
