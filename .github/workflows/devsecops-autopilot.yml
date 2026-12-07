@@ -74,9 +74,26 @@ jobs:
     needs: [sast-semgrep, sca-trivy]
     steps:
       - uses: actions/checkout@v4
-      - name: Levantar entorno efímero con src/
+      - name: Levantar entorno efímero endurecido con src/
         run: |
-          python3 -m http.server 8080 --directory src &
+          python3 -c '
+          import http.server, functools
+          class SecureHandler(http.server.SimpleHTTPRequestHandler):
+              server_version = "CIBERNET-Web"
+              sys_version = ""
+              def end_headers(self):
+                  self.send_header("Content-Security-Policy", "default-src \x27self\x27")
+                  self.send_header("X-Frame-Options", "DENY")
+                  self.send_header("X-Content-Type-Options", "nosniff")
+                  self.send_header("Permissions-Policy", "geolocation=(), camera=(), microphone=()")
+                  self.send_header("Cross-Origin-Embedder-Policy", "require-corp")
+                  self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+                  self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+                  self.send_header("Cache-Control", "no-store")
+                  super().end_headers()
+          handler = functools.partial(SecureHandler, directory="src")
+          http.server.HTTPServer(("0.0.0.0", 8080), handler).serve_forever()
+          ' &
           sleep 3
       - name: Rastrear y auditar rutas dinámicamente
         uses: zaproxy/action-baseline@v0.14.0
